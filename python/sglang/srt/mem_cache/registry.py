@@ -276,6 +276,16 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
                 "option that selected another tree cache for this model."
             )
 
+    if get_memory().radix_eviction_policy == "agent":
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        # The agent policy reads wall-clock access times; the unified tree uses a logical counter.
+        if isinstance(cache, UnifiedRadixCache):
+            raise ValueError(
+                "--radix-eviction-policy agent requires the plain RadixCache, but "
+                f"tree_cache is {type(cache).__name__}."
+            )
+
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     if get_serving().enable_streaming_session and not isinstance(

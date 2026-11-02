@@ -46,6 +46,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cpp_utils.native_hash import get_native_hash
 from sglang.srt.mem_cache.evict_policy import (
+    AgentStrategy,
     EvictionStrategy,
     FIFOStrategy,
     FILOStrategy,
@@ -66,6 +67,7 @@ _EVICTION_POLICY_FACTORIES: dict[str, Callable[..., EvictionStrategy]] = {
     "priority": PriorityStrategy,
     "slru": SLRUStrategy,
     "tlru": TLRUStrategy,
+    "agent": AgentStrategy,
 }
 
 

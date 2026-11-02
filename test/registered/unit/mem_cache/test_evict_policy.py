@@ -6,9 +6,10 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cpu_ci(est_time=5, suite="stage-b-test-cpu-intel")
 
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.evict_policy import (
+    AgentStrategy,
     FIFOStrategy,
     FILOStrategy,
     LFUStrategy,
@@ -185,6 +186,25 @@ class TestEvictionOrdering(unittest.TestCase):
         ]
         actual = [strategy.get_priority(n) for n in eviction_order]
         self.assertEqual(actual, expected)
+
+
+class TestAgentStrategy(unittest.TestCase):
+    def test_eviction_order_by_segment_then_recency(self):
+        strategy = AgentStrategy(idle_s=100.0, shared_hits=4)
+        nodes = [
+            _make_node(hit_count=9, last_access_time=1.0),  # shared prefix, oldest
+            _make_node(hit_count=1, last_access_time=950.0),  # live tail
+            _make_node(hit_count=0, last_access_time=500.0),  # idle tail, newer
+            _make_node(hit_count=0, last_access_time=200.0),  # idle tail, older
+        ]
+        with patch("sglang.srt.mem_cache.evict_policy.time.monotonic", return_value=1000.0):
+            eviction_order = sorted(nodes, key=strategy.get_priority)
+            actual = [strategy.get_priority(n) for n in eviction_order]
+        self.assertEqual(actual, [(0, 200.0), (0, 500.0), (1, 950.0), (2, 1.0)])
+
+    def test_invalid_config_rejected(self):
+        with self.assertRaises(ValueError):
+            AgentStrategy(idle_s=0.0, shared_hits=2)
 
 
 if __name__ == "__main__":

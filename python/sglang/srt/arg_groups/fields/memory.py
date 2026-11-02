@@ -32,7 +32,8 @@ class Memory(msgspec.Struct):
                 "lower-priority requests first, and 'tlru' stands for "
                 "Tail-Optimized LRU (arXiv:2510.15152), which evicts the part of "
                 "a conversation that cannot affect tail TTFT before falling back "
-                "to LRU. See "
+                "to LRU, and 'agent' evicts tails of idle sessions first, then live "
+                "session tails, and keeps prefixes shared across sessions last. See "
                 "https://docs.sglang.io/docs/advanced_features/radix_eviction_policy "
                 "for what each policy optimizes for."
             ),
@@ -54,7 +55,8 @@ class Memory(msgspec.Struct):
                 "next_prompt_estimate (ints, tokens), e.g. "
                 '\'{"threshold": 4096, "next_prompt_estimate": 512}\'. An '
                 "unrecognized key fails at startup, naming the key and the "
-                "policy. See "
+                "policy. 'agent' takes idle_s (float seconds, default 300) and "
+                "shared_hits (int, default 4); it needs the plain radix tree. See "
                 "https://docs.sglang.io/docs/advanced_features/radix_eviction_policy#policy-parameters "
                 "for the full parameter list."
             ),

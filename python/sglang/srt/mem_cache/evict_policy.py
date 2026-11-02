@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Tuple, Union
 
@@ -98,3 +99,31 @@ class SLRUStrategy(EvictionStrategy):
 
         is_protected = 1 if node.hit_count >= self.protected_threshold else 0
         return (is_protected, node.last_access_time)
+
+
+class AgentStrategy(EvictionStrategy):
+    """Agent-aware three-segment LRU. Smaller keys are evicted first.
+
+    Segment 0: tails of sessions idle longer than idle_s, whose next turn is unlikely.
+    Segment 1: live session tails, whose next turn arrives after a tool call.
+    Segment 2: hit_count >= shared_hits, prefixes shared across sessions (system prompt, tool schema).
+    Inside a segment the least recently used node goes first. Needs last_access_time in
+    time.monotonic() seconds, which is the plain RadixCache clock.
+    """
+
+    def __init__(self, idle_s: float = 300.0, shared_hits: int = 4):
+        if idle_s <= 0 or shared_hits <= 0:
+            raise ValueError(
+                f"agent policy needs idle_s > 0 and shared_hits > 0, got {idle_s} and {shared_hits}"
+            )
+        self.idle_s = idle_s
+        self.shared_hits = shared_hits
+
+    def get_priority(self, node: TreeNode) -> Tuple[int, float]:
+        if node.hit_count >= self.shared_hits:
+            segment = 2
+        elif time.monotonic() - node.last_access_time > self.idle_s:
+            segment = 0
+        else:
+            segment = 1
+        return (segment, node.last_access_time)
