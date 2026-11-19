@@ -117,6 +117,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.continuum import ContinuumState
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -651,6 +652,9 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+
+        # Init continuum KV pinning (no-op unless --schedule-policy continuum)
+        self.maybe_init_continuum()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1429,6 +1433,22 @@ class Scheduler(
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
 
+    def maybe_init_continuum(self):
+        """Pin finished agent turns in the radix tree for a TTL (arXiv:2511.02230)."""
+        self.continuum: Optional[ContinuumState] = None
+        if self.schedule_policy != "continuum":
+            return
+        self.continuum = ContinuumState(
+            tree_cache=self.tree_cache,
+            ttl_s=get_schedule().continuum_ttl_s,
+            match_slack_tokens=get_schedule().continuum_match_slack_tokens,
+            metrics_collector=(
+                self.metrics_collector if self.metrics_reporter.enable_metrics else None
+            ),
+        )
+        self.tree_cache.continuum = self.continuum
+        self.policy.continuum = self.continuum
+
     def init_soft_watchdog(self):
         if (x := get_device().soft_watchdog_timeout) is not None:
             self.soft_watchdog = create_scheduler_watchdog(
@@ -2138,6 +2158,8 @@ class Scheduler(
     def process_input_requests(self, recv_reqs: List):
         now = time.monotonic()
         self.session_controller.maybe_reap(now)
+        if self.continuum is not None:
+            self.continuum.sweep(waiting_queue=self.waiting_queue)
 
         for recv_req in recv_reqs:
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -3366,6 +3388,8 @@ class Scheduler(
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            if self.continuum is not None:
+                self.continuum.assign_program(req)
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -4343,6 +4367,13 @@ class Scheduler(
             return batch
 
         kv_full_retract_flag = not batch.check_decode_mem()
+        # Continuum releases its pins, newest first, before any running request is retracted.
+        while (
+            kv_full_retract_flag
+            and self.continuum is not None
+            and self.continuum.unpin_for_pressure()
+        ):
+            kv_full_retract_flag = not batch.check_decode_mem()
         if kv_full_retract_flag and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
@@ -5350,6 +5381,8 @@ class Scheduler(
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
             self.cur_batch_for_debug = None
             self.last_batch = None
+            if self.continuum is not None:
+                self.continuum.unpin_all()
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()

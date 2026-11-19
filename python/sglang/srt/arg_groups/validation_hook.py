@@ -303,6 +303,17 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
+    if cfg.retraction_policy == "continuum" and cfg.schedule_policy != "continuum":
+        raise ValueError(
+            "--retraction-policy continuum requires --schedule-policy continuum"
+        )
+    if cfg.schedule_policy == "continuum":
+        if cfg.disable_radix_cache:
+            raise ValueError("--schedule-policy continuum requires the radix cache")
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "--schedule-policy continuum does not support PD disaggregation"
+            )
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

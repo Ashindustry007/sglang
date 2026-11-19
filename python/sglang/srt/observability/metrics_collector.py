@@ -562,6 +562,33 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total number of retracted output tokens.",
             labelnames=labels.keys(),
         )
+        self.continuum_pins_total = Counter(
+            name="sglang:continuum_pins_total",
+            documentation="Finished agent turns whose KV was pinned for the continuum TTL.",
+            labelnames=labels.keys(),
+        )
+        self.continuum_unpins_total = Counter(
+            name="sglang:continuum_unpins_total",
+            documentation="Continuum pins released, by reason: ttl, next_turn or pressure.",
+            labelnames=[*labels.keys(), "reason"],
+        )
+        self.continuum_program_matches_total = Counter(
+            name="sglang:continuum_program_matches_total",
+            documentation="Requests without a session_id matched to a known program by prompt.",
+            labelnames=labels.keys(),
+        )
+        self.continuum_pinned_programs = Gauge(
+            name="sglang:continuum_pinned_programs",
+            documentation="Agent programs whose last turn is pinned.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self.continuum_pinned_tokens = Gauge(
+            name="sglang:continuum_pinned_tokens",
+            documentation="Tokens on the radix-tree paths held by continuum pins.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
             documentation="The number of paused requests by async weight sync.",
@@ -1489,6 +1516,19 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_retracted_output_tokens_total.labels(**self.labels).inc(
             num_retracted_output_tokens
         )
+
+    def increment_continuum_pins(self) -> None:
+        self.continuum_pins_total.labels(**self.labels).inc()
+
+    def increment_continuum_unpins(self, reason: str) -> None:
+        self.continuum_unpins_total.labels(**self.labels, reason=reason).inc()
+
+    def increment_continuum_program_matches(self) -> None:
+        self.continuum_program_matches_total.labels(**self.labels).inc()
+
+    def set_continuum_pinned(self, *, num_programs: int, num_tokens: int) -> None:
+        self.continuum_pinned_programs.labels(**self.labels).set(num_programs)
+        self.continuum_pinned_tokens.labels(**self.labels).set(num_tokens)
 
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"

@@ -93,6 +93,7 @@ class Schedule(msgspec.Struct):
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
+                "continuum",
             ],
         ),
     ] = "fcfs"
@@ -127,11 +128,25 @@ class Schedule(msgspec.Struct):
                 "'length' preserves the existing behavior and retracts short-output, "
                 "long-input requests first. 'priority' retracts lower-priority "
                 "requests first, using the same priority direction as priority "
-                "scheduling."
+                "scheduling. 'continuum' retracts the request whose agent program "
+                "arrived last first, keeping final turns; it needs --schedule-policy "
+                "continuum."
             ),
-            choices=["length", "priority"],
+            choices=["length", "priority", "continuum"],
         ),
     ] = "length"
+    continuum_ttl_s: A[
+        float,
+        "With --schedule-policy continuum, how long a finished agent turn's KV stays "
+        "pinned in the radix tree, in seconds, waiting for the program's next turn "
+        "(arXiv:2511.02230).",
+    ] = 2.0
+    continuum_match_slack_tokens: A[
+        int,
+        "With --schedule-policy continuum and no session_id on the request, a request "
+        "joins the program whose last prompt it extends; this many tokens at the end of "
+        "that prompt may differ, since chat templates re-render it.",
+    ] = 32
     schedule_conservativeness: A[
         float,
         "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently.",

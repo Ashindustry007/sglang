@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
+    get_schedule,
     get_serving,
 )
 
@@ -283,6 +284,16 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
         if isinstance(cache, UnifiedRadixCache):
             raise ValueError(
                 "--radix-eviction-policy agent requires the plain RadixCache, but "
+                f"tree_cache is {type(cache).__name__}."
+            )
+
+    if get_schedule().schedule_policy == "continuum":
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        # Continuum pins hold TreeLocks on plain TreeNodes; the unified tree keys nodes by NodeId.
+        if isinstance(cache, UnifiedRadixCache):
+            raise ValueError(
+                "--schedule-policy continuum requires the plain RadixCache, but "
                 f"tree_cache is {type(cache).__name__}."
             )
 

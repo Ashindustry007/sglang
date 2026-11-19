@@ -95,6 +95,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
+from sglang.srt.managers.continuum import continuum_retraction_key
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
@@ -1082,6 +1083,9 @@ class Req(ReqDllmMixin):
         self.session_id = session_id
         # Used by the session radix cache to reject registration after a close/reopen.
         self.session_generation: Optional[int] = None
+        # Set by ContinuumState.assign_program when the request enters the waiting queue.
+        self.continuum_program: Optional[str] = None
+        self.continuum_first_entry: Optional[float] = None
         self.input_embeds = input_embeds
         self.positional_embed_overrides = positional_embed_overrides
         self.multi_item_delimiter_indices = multi_item_delimiter_indices
@@ -3398,6 +3402,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         def length_key(req: Req) -> Tuple[int, int]:
             return (len(req.output_ids), -len(req.origin_input_ids))
+
+        if get_schedule().retraction_policy == "continuum":
+            sorted_indices.sort(
+                key=lambda i: (continuum_retraction_key(reqs[i]), length_key(reqs[i])),
+                reverse=True,
+            )
+            return sorted_indices
 
         if get_schedule().retraction_policy == "priority":
             priority_sign = (
