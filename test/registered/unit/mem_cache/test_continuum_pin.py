@@ -7,12 +7,17 @@ import torch
 
 from sglang.srt.managers.continuum import ContinuumState
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -27,11 +32,50 @@ class _Clock:
         return self.now
 
 
-class TestContinuumPin(CustomTestCase):
+def _plain_cache():
+    allocator = unittest.mock.Mock()
+    allocator.device = torch.device("cpu")
+    return RadixCache.create_simulated(mock_allocator=allocator)
+
+
+def _unified_cache():
+    kv_pool = MHATokenToKVPool(
+        size=64,
+        page_size=1,
+        dtype=torch.float16,
+        head_num=2,
+        head_dim=8,
+        layer_num=1,
+        device="cpu",
+        enable_memory_saver=False,
+    )
+    allocator = TokenToKVPoolAllocator(
+        size=64,
+        dtype=torch.float16,
+        device="cpu",
+        kvcache=kv_pool,
+        need_sort=False,
+    )
+    return UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            eviction_policy="lru",
+            tree_components=(ComponentType.FULL,),
+        )
+    )
+
+
+class _PinCases:
+    """Pin semantics that must hold on every radix tree the scheduler can build."""
+
+    def make_cache(self):
+        raise NotImplementedError
+
     def setUp(self):
-        allocator = unittest.mock.Mock()
-        allocator.device = torch.device("cpu")
-        self.cache = RadixCache.create_simulated(mock_allocator=allocator)
+        self.cache = self.make_cache()
         self.clock = _Clock()
         self.state = ContinuumState(
             tree_cache=self.cache, ttl_s=2.0, match_slack_tokens=4, clock=self.clock
@@ -40,13 +84,18 @@ class TestContinuumPin(CustomTestCase):
     def _finished_turn(self, rid, tokens, *, finished_reason=None, last_step=False):
         """A request whose KV the tree already holds, as after checkpoint()."""
         key = RadixKey(array("q", tokens))
-        self.cache.insert(
-            InsertParams(key=key, value=torch.arange(len(tokens), dtype=torch.int64))
+        allocator = self.cache.token_to_kv_pool_allocator
+        value = (
+            allocator.alloc(len(tokens)).to(torch.int64)
+            if isinstance(self.cache, UnifiedRadixCache)
+            else torch.arange(len(tokens), dtype=torch.int64)
         )
+        self.cache.insert(InsertParams(key=key, value=value))
         node = self.cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
         req = SimpleNamespace(
             rid=rid,
             session_id=None,
+            extra_key=None,
             origin_input_ids=array("q", tokens),
             continuum_program=None,
             continuum_first_entry=None,
@@ -65,7 +114,7 @@ class TestContinuumPin(CustomTestCase):
         self.state.on_release(req, checkpointed=True)
         self.assertEqual(self.cache.evictable_size(), 0)
         self.cache.evict(EvictParams(num_tokens=4))
-        self.assertEqual(self.cache.total_size(), 4)
+        self.assertEqual(self.cache.protected_size(), 4)
 
         self.clock.now = 2.5
         self.state.sweep(waiting_queue=[])
@@ -111,6 +160,16 @@ class TestContinuumPin(CustomTestCase):
         self.state.unpin_all()
         self.assertFalse(self.state.unpin_for_pressure())
         self.assertEqual(self.cache.protected_size(), 0)
+
+
+class TestContinuumPinRadixCache(_PinCases, CustomTestCase):
+    def make_cache(self):
+        return _plain_cache()
+
+
+class TestContinuumPinUnifiedRadixCache(_PinCases, CustomTestCase):
+    def make_cache(self):
+        return _unified_cache()
 
 
 if __name__ == "__main__":

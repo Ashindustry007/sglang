@@ -1,4 +1,7 @@
-"""Continuum (arXiv 2511.02230) on the plain radix cache.
+"""Continuum (arXiv 2511.02230) on the radix tree caches.
+
+A pin is one more TreeLock holder taken through ``tree_cache.lock``, the same API a running
+request holds its prefix with, so it works on RadixCache and UnifiedRadixCache alike.
 
 A finished agent turn keeps its KV locked in the tree for a fixed TTL, so the next turn of
 the same program, which arrives after a tool call, reuses it. The waiting queue runs
@@ -179,7 +182,8 @@ class ContinuumState:
             is_last_step(req)
             or _is_abort(req.finished_reason)
             or req.last_node is None
-            or req.last_node is self.tree_cache.root_node
+            # A node object on RadixCache, a NodeId on UnifiedRadixCache; == covers both.
+            or req.last_node == self.tree_cache.root_node_handle(req.extra_key)
         )
 
     def _unpin(self, *, key: str, reason: str) -> None:
