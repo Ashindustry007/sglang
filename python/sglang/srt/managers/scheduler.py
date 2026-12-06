@@ -118,6 +118,7 @@ from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.continuum import ContinuumState
+from sglang.srt.managers.continuum_policies import make_continuum
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -1438,7 +1439,8 @@ class Scheduler(
         self.continuum: Optional[ContinuumState] = None
         if self.schedule_policy != "continuum":
             return
-        self.continuum = ContinuumState(
+        self.continuum = make_continuum(
+            get_schedule().continuum_policy,
             tree_cache=self.tree_cache,
             ttl_s=get_schedule().continuum_ttl_s,
             match_slack_tokens=get_schedule().continuum_match_slack_tokens,

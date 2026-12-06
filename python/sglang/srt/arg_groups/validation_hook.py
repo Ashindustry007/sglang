@@ -314,6 +314,9 @@ def check_server_args(server_args: Any):
             raise ValueError(
                 "--schedule-policy continuum does not support PD disaggregation"
             )
+        from sglang.srt.managers.continuum_policies import check_policy
+
+        check_policy(cfg.continuum_policy)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

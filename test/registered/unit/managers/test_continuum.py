@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from sglang.srt.managers.continuum import ContinuumState
+from sglang.srt.managers.continuum_policies import BASE, POLICIES, make_continuum
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -149,6 +151,37 @@ class TestContinuumRetractionOrder(CustomTestCase):
         order = self._order([early, late, late_final])
         self.assertEqual(order[-1], 1)  # "b": latest non-final program
         self.assertEqual(order[0], 2)  # final turn is kept longest
+
+
+class _DummyPolicy(ContinuumState):
+    pass
+
+
+class TestContinuumPolicyRegistry(CustomTestCase):
+    def _make(self, name):
+        return make_continuum(
+            name,
+            tree_cache=SimpleNamespace(),
+            ttl_s=2.0,
+            match_slack_tokens=4,
+            clock=_Clock(),
+        )
+
+    def test_base_is_the_frozen_continuum_state(self):
+        self.assertIs(type(self._make(BASE)), ContinuumState)
+
+    def test_unknown_policy_fails_fast(self):
+        with self.assertRaises(ValueError):
+            self._make("no-such-version")
+
+    def test_registered_version_is_built(self):
+        with mock.patch.dict(POLICIES, {"dummy": f"{__name__}:_DummyPolicy"}):
+            self.assertIs(type(self._make("dummy")), _DummyPolicy)
+
+    def test_entry_must_be_a_continuum_state(self):
+        with mock.patch.dict(POLICIES, {"bad": f"{__name__}:_Clock"}):
+            with self.assertRaises(TypeError):
+                self._make("bad")
 
 
 if __name__ == "__main__":

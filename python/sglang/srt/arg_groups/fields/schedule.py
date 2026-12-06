@@ -141,6 +141,12 @@ class Schedule(msgspec.Struct):
         "pinned in the radix tree, in seconds, waiting for the program's next turn "
         "(arXiv:2511.02230).",
     ] = 2.0
+    continuum_policy: A[
+        str,
+        "With --schedule-policy continuum, which Continuum version to run: 'base' is the "
+        "frozen fixed-TTL Continuum; experiment versions are listed in "
+        "sglang/srt/managers/continuum_policies/__init__.py.",
+    ] = "base"
     continuum_match_slack_tokens: A[
         int,
         "With --schedule-policy continuum and no session_id on the request, a request "
