@@ -23,6 +23,13 @@ BASE = "base"
 
 POLICIES = {
     BASE: "sglang.srt.managers.continuum:ContinuumState",
+    # Ash's Continuum port; the same frozen code as base, named for side-by-side runs.
+    "ash": "sglang.srt.managers.continuum:ContinuumState",
+    # Raghu's vLLM experiments (continuum_policies/raghu.py), each on top of ash plus his two fixes.
+    "raghu": "sglang.srt.managers.continuum_policies.raghu:RaghuContinuum",
+    "raghu-zipcache": "sglang.srt.managers.continuum_policies.raghu:RaghuZipCacheContinuum",
+    "raghu-pressure": "sglang.srt.managers.continuum_policies.raghu:RaghuPressureContinuum",
+    "raghu-adaptive": "sglang.srt.managers.continuum_policies.raghu:RaghuAdaptiveContinuum",
 }
 
 

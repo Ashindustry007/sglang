@@ -119,6 +119,7 @@ from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.continuum import ContinuumState
 from sglang.srt.managers.continuum_policies import make_continuum
+from sglang.srt.managers.continuum_policies.runtime import RuntimeContinuum
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
@@ -1450,6 +1451,16 @@ class Scheduler(
         )
         self.tree_cache.continuum = self.continuum
         self.policy.continuum = self.continuum
+        if isinstance(self.continuum, RuntimeContinuum):
+            # Without overlap, forwards run on the scheduler's own stream.
+            self.continuum.bind_runtime(
+                kv_pool=self.token_to_kv_pool_allocator.get_kvcache(),
+                req_to_token=self.req_to_token_pool.req_to_token,
+                forward_stream=self.forward_stream if self.enable_overlap else None,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                max_running_requests=self.max_running_requests,
+                ttr_weights_path=get_schedule().continuum_ttr_weights,
+            )
 
     def init_soft_watchdog(self):
         if (x := get_device().soft_watchdog_timeout) is not None:
@@ -4959,6 +4970,8 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
+        if isinstance(self.continuum, RuntimeContinuum):
+            self.continuum.before_batch_result(batch)
         snapshot = self.publish_load_snapshot(force=batch.forward_mode.is_extend())
         # Router-facing gauge on the dedicated PUB socket, reusing the
         # snapshot above rather than walking the queues again.

@@ -147,6 +147,11 @@ class Schedule(msgspec.Struct):
         "frozen fixed-TTL Continuum; experiment versions are listed in "
         "sglang/srt/managers/continuum_policies/__init__.py.",
     ] = "base"
+    continuum_ttr_weights: A[
+        Optional[str],
+        "With --continuum-policy raghu-pressure, a JSON file of the 5 time-to-reuse weights "
+        "(bias, turn, prompt kilotokens, last tool gap s, EWMA tool gap s); unset uses the hand weights.",
+    ] = None
     continuum_match_slack_tokens: A[
         int,
         "With --schedule-policy continuum and no session_id on the request, a request "

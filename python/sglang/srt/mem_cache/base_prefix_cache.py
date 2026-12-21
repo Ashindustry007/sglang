@@ -394,6 +394,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     kv_events: Optional[KVCacheEventRecorder] = None
     # Set by the scheduler under --schedule-policy continuum; release_kv_cache calls it.
     continuum: Optional[ContinuumState] = None
+    # Seconds of the last HiCache host-to-device load; the raghu-adaptive move cost reads it.
+    last_load_back_s: Optional[float] = None
 
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled

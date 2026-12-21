@@ -3429,11 +3429,11 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                 if ack.num_bytes > 0:
                     self.metrics_collector.increment_load_back_num_bytes(ack.num_bytes)
-                if ack.timing_enabled:
-                    duration_ms = ack.start_event.elapsed_time(ack.finish_event)
-                    self.metrics_collector.observe_load_back_duration(
-                        duration_ms / 1000.0
-                    )
+            if ack.timing_enabled:
+                duration_s = ack.start_event.elapsed_time(ack.finish_event) / 1000.0
+                self.last_load_back_s = duration_s
+                if self.metrics_collector is not None:
+                    self.metrics_collector.observe_load_back_duration(duration_s)
             finish_count -= 1
 
     # ---- HiCache: Scheduler Entry Points ----
