@@ -104,7 +104,8 @@ def load_ttr_weights(path: Optional[str]) -> Tuple[float, ...]:
 
 # ---- Adaptive cache action (cache_policy.py) ----
 
-Action = Literal["keep", "quant_keep", "move", "evict"]
+# quant_move comes from adaptive2 (cache_policy.py on the box, 2026-12-21).
+Action = Literal["keep", "quant_keep", "move", "quant_move", "evict"]
 GapObs = Tuple[float, bool]  # (gap seconds, censored: the gap was at least this long)
 CAP_S = 8.0
 FALLBACK_COUNT = 100
@@ -196,3 +197,13 @@ def choose_action(
                 best = CacheChoice(action, tau_s, p, expected_s)
     assert best is not None
     return best
+
+
+def choice_on_ttl_drop(
+    *, prefill_s: float, copy_out_s: float, copy_back_s: float, probability: float
+) -> CacheChoice:
+    """adaptive2: when a pin's TTL runs out, quantize-and-move it to the host if that beats a re-prefill."""
+    move_s = copy_out_s + probability * copy_back_s + QUANT_OVERHEAD_S
+    if move_s < prefill_s:
+        return CacheChoice("quant_move", 0.0, probability, move_s)
+    return CacheChoice("evict", 0.0, probability, prefill_s)

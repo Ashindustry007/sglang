@@ -30,6 +30,7 @@ POLICIES = {
     "raghu-zipcache": "sglang.srt.managers.continuum_policies.raghu:RaghuZipCacheContinuum",
     "raghu-pressure": "sglang.srt.managers.continuum_policies.raghu:RaghuPressureContinuum",
     "raghu-adaptive": "sglang.srt.managers.continuum_policies.raghu:RaghuAdaptiveContinuum",
+    "raghu-adaptive2": "sglang.srt.managers.continuum_policies.raghu:RaghuAdaptive2Continuum",
 }
 
 

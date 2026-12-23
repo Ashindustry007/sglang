@@ -6,12 +6,14 @@ import torch
 from sglang.srt.managers.continuum_policies import make_continuum
 from sglang.srt.managers.continuum_policies import raghu_rules as rules
 from sglang.srt.managers.continuum_policies.raghu import (
+    RaghuAdaptive2Continuum,
     RaghuAdaptiveContinuum,
     RaghuPressureContinuum,
     RaghuZipCacheContinuum,
 )
 from sglang.srt.managers.continuum_policies.zipcache import (
     CHUNK_TOKENS,
+    LoadBackSqueezer,
     ZipCacheSqueezer,
     split_rows,
     squeeze_chunks,
@@ -84,7 +86,9 @@ def _pool(dtype):
     buffers = [torch.randn(POOL_ROWS, HEADS, DIM).to(dtype) for _ in range(2)]
     if store_dtype != dtype:
         buffers = [b.view(store_dtype) for b in buffers]
-    return SimpleNamespace(k_buffer=[buffers[0]], v_buffer=[buffers[1]], dtype=dtype, store_dtype=store_dtype)
+    return SimpleNamespace(
+        k_buffer=[buffers[0]], v_buffer=[buffers[1]], dtype=dtype, store_dtype=store_dtype, start_layer=0
+    )
 
 
 def _zip_req(rid, committed, retraction_count=0):
@@ -199,6 +203,12 @@ class TestRaghuRules(CustomTestCase):
         self.assertEqual(self._choice([(5.0, False)] * 4, 4.0, 0.2, 3.0).action, "evict")
         self.assertEqual(self._choice([(0.5, False), (5.0, False)], 10.0, 20.0, 0.01).action, "keep")
 
+    def test_ttl_drop_choice_matches_vllm_adaptive2_cases(self):
+        moved = rules.choice_on_ttl_drop(prefill_s=20.0, copy_out_s=3.0, copy_back_s=3.0, probability=1.0)
+        self.assertEqual(moved.action, "quant_move")
+        evicted = rules.choice_on_ttl_drop(prefill_s=0.2, copy_out_s=3.0, copy_back_s=3.0, probability=1.0)
+        self.assertEqual(evicted.action, "evict")
+
     def test_censored_gap_counts_only_when_it_already_exceeds_tau(self):
         self.assertEqual(rules.probability_le([(3.0, True)], 2.0), 0.0)
         self.assertEqual(rules.probability_le([(1.0, True)], 2.0), 0.0)  # unknown: dropped, no evidence
@@ -222,7 +232,7 @@ class _Tree:
     def __init__(self):
         self.locks = {}
         self.backed_up = set()
-        self.cache_controller = object()
+        self.cache_controller = SimpleNamespace(load_transform=None)
         self.last_load_back_s = None
         self.evictable = 0
 
@@ -278,12 +288,16 @@ class TestRaghuVersions(CustomTestCase):
         self.assertIsInstance(_version("raghu-zipcache", _Clock(), tree), RaghuZipCacheContinuum)
         self.assertIsInstance(_version("raghu-pressure", _Clock(), tree), RaghuPressureContinuum)
         self.assertIsInstance(_version("raghu-adaptive", _Clock(), tree), RaghuAdaptiveContinuum)
+        state = _version("raghu-adaptive2", _Clock(), tree)
+        self.assertIsInstance(state, RaghuAdaptive2Continuum)
+        self.assertIsInstance(tree.cache_controller.load_transform, LoadBackSqueezer)
 
     def test_adaptive_refuses_to_start_without_hicache(self):
         tree = _Tree()
         tree.cache_controller = None
-        with self.assertRaises(ValueError):
-            _version("raghu-adaptive", _Clock(), tree)
+        for name in ("raghu-adaptive", "raghu-adaptive2"):
+            with self.assertRaises(ValueError):
+                _version(name, _Clock(), tree)
 
     def test_next_turn_admission_drops_the_pin(self):
         clock, tree = _Clock(), _Tree()
@@ -362,6 +376,53 @@ class TestRaghuVersions(CustomTestCase):
         clock.now = 100.0
         state.sweep(waiting_queue=[])
         self.assertEqual(state.gap_global[-1], (tau, True))
+
+    def _adaptive2_pinned(self, tokens, backed_up):
+        clock, tree = _Clock(), _Tree()
+        state = _version("raghu-adaptive2", clock, tree)
+        tree.last_load_back_s = 0.1
+        turn = _turn("t1", "s", node="n1", tokens=tokens)
+        if backed_up:
+            tree.backed_up.add("n1")
+        state.assign_program(turn)
+        state.on_release(turn, checkpointed=True)
+        self.assertEqual(state.pin_meta[turn.continuum_program].tier, "hot")  # pins like plain Continuum
+        clock.now = 5.0
+        state.sweep(waiting_queue=[])
+        return state, tree, turn.continuum_program
+
+    def test_adaptive2_quant_moves_at_ttl_when_copy_beats_prefill(self):
+        state, _, key = self._adaptive2_pinned(tokens=2800 * 5, backed_up=True)
+        self.assertNotIn(key, state.pins)
+        self.assertEqual(state.num_actions["quant_move"], 1)
+        self.assertIn(key, state.moved_programs)
+
+    def test_adaptive2_holds_quant_move_until_the_host_copy_lands(self):
+        state, tree, key = self._adaptive2_pinned(tokens=2800 * 5, backed_up=False)
+        self.assertEqual(state.pin_meta[key].tier, "move")
+        tree.backed_up.add("n1")
+        state.sweep(waiting_queue=[])
+        self.assertNotIn(key, state.pins)
+
+    def test_adaptive2_evicts_at_ttl_when_prefill_is_cheaper(self):
+        state, _, key = self._adaptive2_pinned(tokens=100, backed_up=True)  # 0.04 s prefill < 0.6 s copy
+        self.assertNotIn(key, state.pins)
+        self.assertEqual(state.num_actions["evict"], 1)
+        self.assertNotIn(key, state.moved_programs)
+
+
+class TestLoadBackSqueezer(CustomTestCase):
+    def test_squeezes_only_the_loaded_slots_of_the_finished_layer(self):
+        pool = _pool(torch.float16)
+        pool.k_buffer.append(pool.k_buffer[0].clone())
+        pool.v_buffer.append(pool.v_buffer[0].clone())
+        before = [b.clone() for b in (*pool.k_buffer, *pool.v_buffer)]
+        loaded = torch.arange(40, 40 + 2 * CHUNK_TOKENS + 5)  # two full chunks + a partial one
+        LoadBackSqueezer(kv_pool=pool)(1, loaded)
+        torch.testing.assert_close(pool.k_buffer[0], before[0])  # layer 0 untouched
+        changed = (pool.k_buffer[1] != before[1]).reshape(POOL_ROWS, -1).any(dim=1).nonzero().flatten().tolist()
+        self.assertTrue(changed)
+        self.assertTrue(set(changed) <= set(range(40, 40 + 2 * CHUNK_TOKENS)))
 
 
 if __name__ == "__main__":

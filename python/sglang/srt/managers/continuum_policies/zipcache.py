@@ -169,15 +169,45 @@ class ZipCacheSqueezer:
 
     def _squeeze_slots(self, locs: torch.Tensor) -> None:
         pool = self._kv_pool
-        chunks = locs.numel() // CHUNK_TOKENS
         for buffer in (*pool.k_buffer, *pool.v_buffer):
-            view = buffer.view(pool.dtype) if pool.store_dtype != pool.dtype else buffer
-            _rows, heads, dim = view.shape
-            values = view[locs].to(torch.float32).reshape(chunks, CHUNK_TOKENS * heads, dim)
-            squeezed, ok = squeeze_chunks(values)
-            encoded = squeezed.reshape(-1, heads, dim).to(pool.dtype)
-            if pool.store_dtype != pool.dtype:
-                encoded = encoded.view(pool.store_dtype)
-            buffer[locs] = encoded
-            self.num_rejected += (~ok).sum()
-        self.num_squeezed_chunks += chunks
+            self.num_rejected += squeeze_buffer_slots(buffer=buffer, pool=pool, locs=locs)
+        self.num_squeezed_chunks += locs.numel() // CHUNK_TOKENS
+
+
+def squeeze_buffer_slots(*, buffer: torch.Tensor, pool, locs: torch.Tensor) -> torch.Tensor:
+    """Squeeze ``locs`` of one K or V buffer in place, 16 slots per chunk in the given order.
+
+    A trailing partial chunk is left alone. Returns the number of chunks the checks rejected (on device).
+    """
+    chunks = locs.numel() // CHUNK_TOKENS
+    locs = locs[: chunks * CHUNK_TOKENS]
+    if chunks == 0:
+        return torch.zeros((), dtype=torch.long, device=buffer.device)
+    view = buffer.view(pool.dtype) if pool.store_dtype != pool.dtype else buffer
+    _rows, heads, dim = view.shape
+    values = view[locs].to(torch.float32).reshape(chunks, CHUNK_TOKENS * heads, dim)
+    squeezed, ok = squeeze_chunks(values)
+    encoded = squeezed.reshape(-1, heads, dim).to(pool.dtype)
+    if pool.store_dtype != pool.dtype:
+        encoded = encoded.view(pool.store_dtype)
+    buffer[locs] = encoded
+    return (~ok).sum()
+
+
+class LoadBackSqueezer:
+    """HiCache load-back hook: squeezes each loaded layer's K and V, as vLLM's adaptive2 unpacks
+    its ZipCache-packed CPU copy into the GPU. Chunks follow the load's slot order."""
+
+    def __init__(self, *, kv_pool) -> None:
+        self._kv_pool = kv_pool
+        self.num_loaded_layers = 0
+
+    def __call__(self, layer_id: int, device_indices: torch.Tensor) -> None:
+        pool = self._kv_pool
+        local = layer_id - pool.start_layer
+        if not 0 <= local < len(pool.k_buffer):
+            return
+        locs = device_indices.to(device=pool.k_buffer[local].device, dtype=torch.long)
+        for buffer in (pool.k_buffer[local], pool.v_buffer[local]):
+            squeeze_buffer_slots(buffer=buffer, pool=pool, locs=locs)
+        self.num_loaded_layers += 1

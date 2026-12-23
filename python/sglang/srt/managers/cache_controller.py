@@ -373,6 +373,9 @@ class HiCacheController:
         # Set by the scheduler to the forward stream; gates load-back H2D
         # behind in-flight forwards (see start_loading).
         self.load_fence_stream = None
+        # Optional (layer_id, device_indices) hook run on the H2D stream after each layer's load-back
+        # copy and before its layer-done event; raghu-adaptive2 squeezes the loaded KV with it.
+        self.load_transform: Optional[Callable[[int, torch.Tensor], None]] = None
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -984,10 +987,18 @@ class HiCacheController:
                 self.load_fence_stream
             )
 
+        on_layer_done = producer_event.complete
+        if self.load_transform is not None:
+            transform = self.load_transform
+
+            def on_layer_done(layer_id: int) -> None:
+                transform(layer_id, device_indices)
+                producer_event.complete(layer_id)
+
         completion = self.l2_transfer_engine.submit_host_to_device(
             self._l2_load_transfers(host_indices, device_indices, pool_transfers),
             start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
+            on_layer_done=on_layer_done,
             transfer_layer_id_max=self.transfer_layer_id_max,
         )
 

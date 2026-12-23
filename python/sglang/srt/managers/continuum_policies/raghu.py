@@ -17,7 +17,12 @@ On top of those, a version switches on (class flags):
 - ``adaptive``: per finished turn, keep / quant_keep / move / evict by expected added seconds
   from the observed tool-gap sample. ``move`` drops the pin once HiCache holds the KV on the
   host, so the next turn loads it back; it needs ``--enable-hierarchical-cache``. As in vLLM,
-  ``quant_keep`` is priced at half the memory but held at full size.
+  ``quant_keep`` is priced at half the memory but held at full size. This is the action set his
+  verified-ttl2 adaptive runs used (vLLM 87b8bc93).
+- ``adaptive2``: pins like plain Continuum; when a pin's TTL runs out it is quantize-and-moved to
+  the host (released once HiCache holds it) if copying beats a re-prefill, else evicted. Every
+  HiCache load-back is squeezed per layer on the load stream before the layer is ready, as vLLM
+  unpacks its ZipCache-packed CPU copy into the GPU. No GPU-side squeeze of live KV.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ import torch
 from sglang.srt.managers.continuum import PROGRAM_FORGET_S, _Pin
 from sglang.srt.managers.continuum_policies import raghu_rules as rules
 from sglang.srt.managers.continuum_policies.runtime import RuntimeContinuum
-from sglang.srt.managers.continuum_policies.zipcache import ZipCacheSqueezer
+from sglang.srt.managers.continuum_policies.zipcache import LoadBackSqueezer, ZipCacheSqueezer
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
@@ -48,13 +53,15 @@ class _PinMeta(msgspec.Struct):
     tier: str
     score: float  # pressure: TTR; adaptive: probability the gap fits tau
     tau_s: Optional[float] = None  # adaptive hold time; a TTL expiry records it as a censored gap
-    node: Any = None  # adaptive move: the node whose host backup releases the pin
+    node: Any = None  # move / quant_move: the node whose host backup releases the pin
+    prompt_tokens: int = 0  # adaptive2 prices the re-prefill at the TTL drop from it
 
 
 class RaghuContinuum(RuntimeContinuum):
     zipcache = False
     pressure = False
     adaptive = False
+    adaptive2 = False
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -64,7 +71,7 @@ class RaghuContinuum(RuntimeContinuum):
         self.turn_count: Dict[str, int] = {}
         self.ewma_gap: Dict[str, float] = {}
         self.num_cold = 0
-        self.num_actions = {action: 0 for action in ("keep", "quant_keep", "move", "evict")}
+        self.num_actions = {action: 0 for action in ("keep", "quant_keep", "move", "quant_move", "evict")}
         # Pressure state.
         self.ttl_scale = 1.0
         self.quiet_steps = 0
@@ -92,8 +99,10 @@ class RaghuContinuum(RuntimeContinuum):
         max_running_requests: int,
         ttr_weights_path: Optional[str],
     ) -> None:
-        if self.adaptive and self.tree_cache.cache_controller is None:
-            raise ValueError("the raghu-adaptive move action needs --enable-hierarchical-cache")
+        if (self.adaptive or self.adaptive2) and self.tree_cache.cache_controller is None:
+            raise ValueError("raghu-adaptive and raghu-adaptive2 need --enable-hierarchical-cache")
+        if self.adaptive2:
+            self.tree_cache.cache_controller.load_transform = LoadBackSqueezer(kv_pool=kv_pool)
         if self.zipcache:
             self._zip = ZipCacheSqueezer(
                 kv_pool=kv_pool, req_to_token=req_to_token, forward_stream=forward_stream
@@ -152,7 +161,7 @@ class RaghuContinuum(RuntimeContinuum):
         self._update_gauges()
 
     def sweep(self, waiting_queue: List[Req]) -> None:
-        if self.adaptive:
+        if self.adaptive or self.adaptive2:
             self._release_stored_moves()
         if self.pressure:
             self._update_pressure(waiting_queue)
@@ -194,7 +203,9 @@ class RaghuContinuum(RuntimeContinuum):
             return self._plan_adaptive(req, key, last_gap)
         if self.pressure:
             return self._plan_pressure(req, key, last_gap)
-        return self.ttl_s, _PinMeta(tier="hot", score=0.0)
+        return self.ttl_s, _PinMeta(
+            tier="hot", score=0.0, node=req.last_node, prompt_tokens=len(req.origin_input_ids)
+        )
 
     def _observe_turn(self, key: str) -> Optional[float]:
         """Tool gap before this turn (its arrival minus the previous turn's finish), or None on a first turn."""
@@ -282,9 +293,29 @@ class RaghuContinuum(RuntimeContinuum):
 
     def _expire(self, key: str) -> None:
         meta = self.pin_meta[key]
+        if self.adaptive2:
+            self._adaptive2_on_drop(key, meta)
+            return
         if self.adaptive and meta.tau_s is not None:
             self._observe_gap(meta.tau_s, censored=True)
         self._unpin(key=key, reason="ttl")
+
+    def _adaptive2_on_drop(self, key: str, meta: _PinMeta) -> None:
+        prefill_s = meta.prompt_tokens / rules.PREFILL_TOKENS_PER_S
+        measured = self.tree_cache.last_load_back_s
+        copy_s = measured if measured is not None else prefill_s
+        choice = rules.choice_on_ttl_drop(
+            prefill_s=prefill_s, copy_out_s=copy_s, copy_back_s=copy_s, probability=meta.score
+        )
+        self.num_actions[choice.action] += 1
+        logger.info("cache_action program=%s action=%s on=ttl_drop expected_s=%.3f", key, choice.action, choice.expected_s)
+        if choice.action == "quant_move" and not self.tree_cache.is_backuped(meta.node):
+            # Hold the GPU copy until the host write-through lands; sweep releases it then.
+            meta.tier = "move"
+            return
+        self._unpin(key=key, reason="ttl")
+        if choice.action == "quant_move":
+            self.moved_programs.add(key)
 
     def _move_pending(self, key: str) -> bool:
         meta = self.pin_meta.get(key)
@@ -346,3 +377,10 @@ class RaghuAdaptiveContinuum(RaghuContinuum):
 
     zipcache = True
     adaptive = True
+
+
+class RaghuAdaptive2Continuum(RaghuContinuum):
+    """Raghu's adaptive2 runs (raghu2 branch): Continuum pins, quant_move or evict at the TTL drop,
+    ZipCache on every HiCache load-back; no GPU squeeze. ZIPCACHE stays unset in his driver."""
+
+    adaptive2 = True
